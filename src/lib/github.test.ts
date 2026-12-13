@@ -6,12 +6,16 @@ import {
   cursorAppGrantBlocksCreate,
   cursorAppSlugs,
   formatCursorAppGrant,
+  globToRegExp,
   grantCursorGithubApp,
   installationIsCursor,
   markPullRequestReady,
   parseGithubRepoUrl,
+  parseOwnerReview,
   parsePullRequestUrl,
+  patchLines,
   resolveGithubToken,
+  underHeading,
 } from "./github.js";
 
 test("parsePullRequestUrl: github.com PR URLs", () => {
@@ -47,10 +51,32 @@ test("markPullRequestReady: looks up the node id, then runs the mutation", async
   assert.deepEqual(calls[1]?.variables, { id: "PR_1" });
 });
 
-function armFetch(opts: { base?: string; allowed?: boolean; armed?: boolean; workflow?: string; mutationError?: string }) {
+function armFetch(opts: {
+  base?: string;
+  allowed?: boolean;
+  armed?: boolean;
+  workflow?: string;
+  mutationError?: string;
+  /** Body of .github/owner-review on the base branch; absent = 404. */
+  ownerReview?: string;
+  ownerReviewStatus?: number;
+  files?: Array<{ filename: string; previous_filename?: string; status?: string; patch?: string }>;
+  /** File contents at the PR head, by path. */
+  head?: Record<string, string>;
+}) {
   const mutations: Array<Record<string, unknown>> = [];
   const fetchImpl: typeof fetch = async (url, init) => {
     const u = String(url);
+    if (u.includes("/contents/.github/owner-review")) {
+      if (opts.ownerReviewStatus) return new Response("", { status: opts.ownerReviewStatus });
+      return opts.ownerReview === undefined ? new Response("Not Found", { status: 404 }) : new Response(opts.ownerReview);
+    }
+    if (/\/pulls\/14\/files\?/.test(u)) return new Response(JSON.stringify(opts.files ?? []));
+    const atHead = /\/contents\/(.+)\?ref=HEAD_SHA$/.exec(u);
+    if (atHead) {
+      const body = opts.head?.[decodeURI(atHead[1] ?? "")];
+      return body === undefined ? new Response("Not Found", { status: 404 }) : new Response(body);
+    }
     if (u.endsWith("/contents/.github/workflows")) {
       return opts.workflow === undefined
         ? new Response("[]")
@@ -71,7 +97,12 @@ function armFetch(opts: { base?: string; allowed?: boolean; armed?: boolean; wor
             autoMergeAllowed: opts.allowed ?? true,
             squashMergeAllowed: true,
             mergeCommitAllowed: true,
-            pullRequest: { id: "PR_1", baseRefName: opts.base ?? "develop", autoMergeRequest: opts.armed ? { enabledAt: "2026-10-03" } : null },
+            pullRequest: {
+              id: "PR_1",
+              baseRefName: opts.base ?? "develop",
+              headRefOid: "HEAD_SHA",
+              autoMergeRequest: opts.armed ? { enabledAt: "2026-10-03" } : null,
+            },
           },
         },
       }),
@@ -104,6 +135,97 @@ test("armAutoMerge: never merges a PR with nothing to wait for", async () => {
 test("armAutoMerge: a PR against main is never armed, even with checks and auto-merge on", async () => {
   const { fetchImpl, mutations } = armFetch({ base: "main" });
   assert.equal(await armAutoMerge(PR, "ghp_x", fetchImpl), "production-branch");
+  assert.equal(mutations.length, 0);
+});
+
+test("globToRegExp: anchored files, directories, names at any depth, and stars", () => {
+  const config = globToRegExp("/src/config.ts");
+  assert.ok(config.test("src/config.ts"));
+  assert.ok(!config.test("src/config.tsx"));
+  assert.ok(!config.test("lib/src/config.ts"));
+  const legal = globToRegExp("/docs/legal/");
+  assert.ok(legal.test("docs/legal/terms.md"));
+  assert.ok(legal.test("docs/legal/old/terms.md"));
+  assert.ok(!legal.test("docs/legalese.md"));
+  assert.ok(!legal.test("docs/legal"));
+  const spec = globToRegExp("SPEC.md");
+  assert.ok(spec.test("SPEC.md") && spec.test("pkg/SPEC.md"));
+  assert.ok(!spec.test("SPECxmd"));
+  const sql = globToRegExp("src/**/*.sql");
+  assert.ok(sql.test("src/db/migrations/0051.sql") && sql.test("src/x.sql"));
+  assert.ok(!sql.test("src/db/x.sqlite"));
+  assert.ok(globToRegExp("*.md").test("docs/a.md"));
+});
+
+test("parseOwnerReview: comments, a heading prefix, and a tail that is not a heading", () => {
+  const rules = parseOwnerReview("# owner decides\n\n/src/config.ts\n/SPEC.md ## 9.\n/README.md fees\n");
+  assert.deepEqual(
+    rules.map((r) => [r.pattern, r.heading]),
+    [
+      ["/src/config.ts", undefined],
+      ["/SPEC.md", "## 9."],
+      ["/README.md", undefined],
+    ],
+  );
+});
+
+test("patchLines: added lines in the new file, removed lines placed before their spot", () => {
+  const patch = "@@ -1,3 +1,4 @@\n a\n-b\n+B\n+C\n c\n\\ No newline at end of file";
+  assert.deepEqual(patchLines(patch), { added: [2, 3], removedAt: [1], removedText: ["b"] });
+});
+
+const SPEC = ["# Spec", "## 8. Scope", "line a", "line b", "## 9. Payments", "intro", "### 9.3 Fees", "fee line", "## 10. Messaging", "msg line"];
+
+test("underHeading: a subsection belongs to its section; the next section ends it", () => {
+  assert.equal(underHeading(SPEC, 8, "## 9."), true);
+  assert.equal(underHeading(SPEC, 5, "## 9."), true);
+  assert.equal(underHeading(SPEC, 3, "## 9."), false);
+  assert.equal(underHeading(SPEC, 10, "## 9."), false);
+  assert.equal(underHeading(SPEC, 0, "## 9."), false);
+});
+
+const GUARD = "# owner decides\n/src/config.ts\n/docs/legal/\n/SPEC.md ## 9.\n";
+
+test("armAutoMerge: a PR that changes an owner path is left for the owner", async () => {
+  const { fetchImpl, mutations } = armFetch({ ownerReview: GUARD, files: [{ filename: "src/config.ts", patch: "@@ -1 +1 @@\n-a\n+b" }] });
+  assert.equal(await armAutoMerge(PR, "ghp_x", fetchImpl), "owner-review");
+  assert.equal(mutations.length, 0);
+});
+
+test("armAutoMerge: a PR outside the owner paths still arms", async () => {
+  const { fetchImpl, mutations } = armFetch({ ownerReview: GUARD, files: [{ filename: "src/routes/coach.ts", patch: "@@ -1 +1 @@\n-a\n+b" }] });
+  assert.equal(await armAutoMerge(PR, "ghp_x", fetchImpl), "armed");
+  assert.equal(mutations.length, 1);
+});
+
+test("armAutoMerge: SPEC.md counts only inside section 9, including a removed section heading", async () => {
+  const head = { "SPEC.md": SPEC.join("\n") };
+  const outside = armFetch({ ownerReview: GUARD, head, files: [{ filename: "SPEC.md", patch: "@@ -3,1 +3,1 @@\n-line A\n+line a" }] });
+  assert.equal(await armAutoMerge(PR, "ghp_x", outside.fetchImpl), "armed");
+
+  const inside = armFetch({ ownerReview: GUARD, head, files: [{ filename: "SPEC.md", patch: "@@ -8,1 +8,1 @@\n-fee 15%\n+fee line" }] });
+  assert.equal(await armAutoMerge(PR, "ghp_x", inside.fetchImpl), "owner-review");
+  assert.equal(inside.mutations.length, 0);
+
+  const withoutNine = ["# Spec", "## 8. Scope", "line a", "line b", "## 10. Messaging", "msg line"].join("\n");
+  const dropped = armFetch({
+    ownerReview: GUARD,
+    head: { "SPEC.md": withoutNine },
+    files: [{ filename: "SPEC.md", patch: "@@ -4,6 +4,2 @@\n line b\n-## 9. Payments\n-intro\n-### 9.3 Fees\n-fee line\n ## 10. Messaging" }],
+  });
+  assert.equal(await armAutoMerge(PR, "ghp_x", dropped.fetchImpl), "owner-review");
+});
+
+test("armAutoMerge: a file moved out of an owner path, or a section rule with no patch, is left for the owner", async () => {
+  const moved = armFetch({ ownerReview: GUARD, files: [{ filename: "docs/terms.md", previous_filename: "docs/legal/terms.md", status: "renamed" }] });
+  assert.equal(await armAutoMerge(PR, "ghp_x", moved.fetchImpl), "owner-review");
+  const big = armFetch({ ownerReview: GUARD, files: [{ filename: "SPEC.md" }] });
+  assert.equal(await armAutoMerge(PR, "ghp_x", big.fetchImpl), "owner-review");
+});
+
+test("armAutoMerge: when the owner list cannot be read, it throws and arms nothing", async () => {
+  const { fetchImpl, mutations } = armFetch({ ownerReviewStatus: 500 });
+  await assert.rejects(armAutoMerge(PR, "ghp_x", fetchImpl), /owner-review: HTTP 500/);
   assert.equal(mutations.length, 0);
 });
 

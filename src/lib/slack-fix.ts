@@ -54,6 +54,8 @@ const ARM_LINES: Record<ArmAutoMergeResult, string> = {
   "not-allowed": "Auto-merge is off in this repo's settings, so a person merges it.",
   "no-required-checks": "The base branch has no required checks, so a person merges it.",
   "production-branch": "This PR targets a production branch, so a person always merges it.",
+  "owner-review":
+    "This PR changes something the product owner decides (the repo's .github/owner-review), so the owner reviews and merges it.",
 };
 
 /** After a verifier report: ready + auto-merge when done, otherwise say why it stays a draft. */

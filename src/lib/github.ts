@@ -94,7 +94,179 @@ export type ArmAutoMergeResult =
   /** No required checks on the base branch, so there is nothing to wait for; a person merges. */
   | "no-required-checks"
   /** The PR targets a production branch (main/master by default); a person always merges. */
-  | "production-branch";
+  | "production-branch"
+  /** The PR changes a path the repo keeps for its owner (.github/owner-review); the owner merges. */
+  | "owner-review";
+
+/** Where a target repo lists what only its owner decides. */
+export const OWNER_REVIEW_FILE = ".github/owner-review";
+
+export interface OwnerReviewRule {
+  pattern: string;
+  re: RegExp;
+  /** A markdown heading prefix such as "## 9.": only lines under it count. */
+  heading?: string;
+}
+
+/**
+ * A gitignore-style path pattern as a RegExp over repo-relative paths. A
+ * leading "/" or an inner "/" anchors it at the root; otherwise it matches a
+ * file name at any depth. A trailing "/" means everything under a directory.
+ * "*" and "?" stay within one path segment; "**" crosses segments.
+ */
+export function globToRegExp(pattern: string): RegExp {
+  let p = pattern.trim();
+  const dirOnly = p.endsWith("/");
+  if (dirOnly) p = p.slice(0, -1);
+  const anchored = p.startsWith("/") || p.includes("/");
+  if (p.startsWith("/")) p = p.slice(1);
+  let out = "";
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i]!;
+    if (c === "*" && p[i + 1] === "*") {
+      if (p[i + 2] === "/") {
+        out += "(?:.*/)?";
+        i += 2;
+      } else {
+        out += ".*";
+        i += 1;
+      }
+    } else if (c === "*") out += "[^/]*";
+    else if (c === "?") out += "[^/]";
+    else out += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp(`^${anchored ? "" : "(?:.*/)?"}${out}${dirOnly ? "/.*" : "(?:/.*)?"}$`);
+}
+
+/**
+ * One rule per line: a path pattern, then optionally a markdown heading
+ * prefix (`/SPEC.md ## 9.`). A line that starts with "#" is a comment.
+ */
+export function parseOwnerReview(text: string): OwnerReviewRule[] {
+  const rules: OwnerReviewRule[] = [];
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const [pattern = "", ...rest] = line.split(/\s+/);
+    const tail = rest.join(" ");
+    // Anything after the path that is not a heading widens the rule to the whole file.
+    rules.push({ pattern, re: globToRegExp(pattern), heading: tail.startsWith("#") ? tail : undefined });
+  }
+  return rules;
+}
+
+/**
+ * Line numbers a unified-diff patch touches, in the new file. A removed line
+ * is placed at the new-file line just before it (0 at the top of the file),
+ * and its text is kept so a removed heading can be recognised.
+ */
+export function patchLines(patch: string): { added: number[]; removedAt: number[]; removedText: string[] } {
+  const added: number[] = [];
+  const removedAt: number[] = [];
+  const removedText: string[] = [];
+  let next = 0;
+  for (const line of patch.split("\n")) {
+    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+    if (hunk) {
+      next = Number(hunk[1]);
+      continue;
+    }
+    if (line.startsWith("+")) added.push(next++);
+    else if (line.startsWith("-")) {
+      removedAt.push(next - 1);
+      removedText.push(line.slice(1));
+    } else if (!line.startsWith("\\")) next++;
+  }
+  return { added, removedAt, removedText };
+}
+
+/** True when 1-based line `lineNo` sits under a heading that starts with `prefix`. */
+export function underHeading(lines: string[], lineNo: number, prefix: string): boolean {
+  const level = /^#+/.exec(prefix)?.[0].length ?? 0;
+  if (!level) return false;
+  for (let i = Math.min(lineNo, lines.length) - 1; i >= 0; i--) {
+    const m = /^(#{1,6})\s/.exec(lines[i] ?? "");
+    if (m && m[1]!.length <= level) return lines[i]!.startsWith(prefix);
+  }
+  return false;
+}
+
+interface PullFile {
+  filename: string;
+  previous_filename?: string;
+  status?: string;
+  patch?: string;
+}
+
+function restHeaders(token: string, accept = "application/vnd.github+json"): Record<string, string> {
+  return { authorization: `Bearer ${token}`, accept, "user-agent": "cloud-agents-slack-bot" };
+}
+
+/**
+ * What a PR changes that the repo keeps for its owner: "path" or
+ * "path ## heading" for each rule it hits. Empty when the repo has no
+ * .github/owner-review on the base branch. Read from the base branch, so a
+ * PR cannot edit its own way out. When in doubt (no patch, no head commit)
+ * it counts as a hit; a failed GitHub call throws, and the caller then
+ * leaves the merge to a person.
+ */
+export async function ownerReviewHits(
+  ref: PullRequestRef,
+  pr: { baseRefName?: string; headRefOid?: string },
+  token: string,
+  fetchImpl: typeof fetch,
+): Promise<string[]> {
+  const repoApi = `https://api.github.com/repos/${ref.owner}/${ref.repo}`;
+  const baseRef = pr.baseRefName ? `?ref=${encodeURIComponent(pr.baseRefName)}` : "";
+  const guard = await fetchImpl(`${repoApi}/contents/${OWNER_REVIEW_FILE}${baseRef}`, {
+    headers: restHeaders(token, "application/vnd.github.raw+json"),
+  });
+  if (guard.status === 404) return [];
+  if (!guard.ok) throw new Error(`reading ${OWNER_REVIEW_FILE}: HTTP ${guard.status}`);
+  const rules = parseOwnerReview(await guard.text());
+  if (!rules.length) return [];
+
+  const files: PullFile[] = [];
+  for (let page = 1; page <= 30; page++) {
+    const res = await fetchImpl(`${repoApi}/pulls/${ref.number}/files?per_page=100&page=${page}`, { headers: restHeaders(token) });
+    if (!res.ok) throw new Error(`listing PR files: HTTP ${res.status}`);
+    const batch = (await res.json()) as PullFile[];
+    files.push(...batch);
+    if (batch.length < 100) break;
+  }
+
+  const hits: string[] = [];
+  for (const file of files) {
+    const paths = [file.filename, file.previous_filename].filter((p): p is string => Boolean(p));
+    for (const rule of rules) {
+      if (!paths.some((p) => rule.re.test(p))) continue;
+      if (!rule.heading) {
+        hits.push(file.filename);
+        continue;
+      }
+      if (!file.patch || !pr.headRefOid) {
+        hits.push(`${file.filename} ${rule.heading}`);
+        continue;
+      }
+      const { added, removedAt, removedText } = patchLines(file.patch);
+      let head: string[] = [];
+      if (file.status !== "removed") {
+        const res = await fetchImpl(`${repoApi}/contents/${encodeURI(file.filename)}?ref=${pr.headRefOid}`, {
+          headers: restHeaders(token, "application/vnd.github.raw+json"),
+        });
+        if (!res.ok) throw new Error(`reading ${file.filename} at the PR head: HTTP ${res.status}`);
+        head = (await res.text()).split("\n");
+      }
+      const heading = rule.heading;
+      const hit =
+        added.some((n) => underHeading(head, n, heading)) ||
+        removedAt.some((n) => underHeading(head, n, heading)) ||
+        removedText.some((t) => t.startsWith(heading));
+      if (hit) hits.push(`${file.filename} ${heading}`);
+    }
+  }
+  return [...new Set(hits)];
+}
 
 /**
  * Branches whose merge ships to production. A job PR against one of these is
@@ -144,14 +316,19 @@ export async function armAutoMerge(
       autoMergeAllowed: boolean;
       squashMergeAllowed: boolean;
       mergeCommitAllowed: boolean;
-      pullRequest: { id: string; baseRefName?: string; autoMergeRequest: { enabledAt: string } | null } | null;
+      pullRequest: {
+        id: string;
+        baseRefName?: string;
+        headRefOid?: string;
+        autoMergeRequest: { enabledAt: string } | null;
+      } | null;
     } | null;
   }>(
     token,
     `query($owner: String!, $repo: String!, $number: Int!) {
        repository(owner: $owner, name: $repo) {
          autoMergeAllowed squashMergeAllowed mergeCommitAllowed
-         pullRequest(number: $number) { id baseRefName autoMergeRequest { enabledAt } }
+         pullRequest(number: $number) { id baseRefName headRefOid autoMergeRequest { enabledAt } }
        }
      }`,
     { owner: ref.owner, repo: ref.repo, number: ref.number },
@@ -164,6 +341,11 @@ export async function armAutoMerge(
   if (pr.baseRefName && productionBranches().includes(pr.baseRefName)) return "production-branch";
   if (await repoArmsItsOwnAutoMerge(ref, token, fetchImpl)) return "repo-managed";
   if (!repo.autoMergeAllowed) return "not-allowed";
+  const hits = await ownerReviewHits(ref, pr, token, fetchImpl);
+  if (hits.length) {
+    console.log(`owner-review ${prUrl}: ${hits.join(", ")}`);
+    return "owner-review";
+  }
 
   const mergeMethod = repo.squashMergeAllowed ? "SQUASH" : repo.mergeCommitAllowed ? "MERGE" : "REBASE";
   try {
