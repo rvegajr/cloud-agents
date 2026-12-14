@@ -40,7 +40,15 @@ section from the repo and the request. Invent nothing you cannot point at.
    expected vs actual when those are already in the evidence. If something
    blocking is still missing, do **not** guess. Set `ready` to false and ask at
    most three specific questions.
-4. If it is enough, write the brief. Scope it tightly: one outcome, explicit
+4. **Owner decisions are not fixes.** A request that changes what anyone pays
+   or is paid (a price, a fee or its cap, a discount, a payout, a referral or
+   invite reward), or that changes terms, privacy or other legal text, is the
+   product owner's decision, even when it arrives as a QA report. A tester
+   asking for it is not the owner deciding it. If the request includes any of
+   these and the owner's approval is not in the thread, set `ready` to false.
+   In `questions`, name each such item, ask whether the product owner has
+   approved it, and ask whether to go ahead with the other items without it.
+5. If it is enough, write the brief. Scope it tightly: one outcome, explicit
    Out: bullets, verification commands copied from `AGENTS.md` / CI, not invented.
 
 ## Output format
